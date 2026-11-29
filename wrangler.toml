@@ -1,0 +1,7 @@
+name = "hub-forum-proxy"
+main = "workers/forum-proxy.js"
+compatibility_date = "2026-10-06"
+
+routes = [
+  { pattern = "techwiz.dad/forum/*", zone_name = "techwiz.dad" }
+]

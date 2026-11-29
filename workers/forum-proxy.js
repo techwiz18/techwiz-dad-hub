@@ -11,11 +11,10 @@
  *    this worker does NO HTML or cookie rewriting — pass-through only, plus
  *    one defensive Location guard for any missed hardcoded redirect.
  *
- * Deploy (needs the Cloudflare account token):
+ * Deploy (needs the Cloudflare account token; config is wrangler.toml):
  *   1. npm i -g wrangler && wrangler login   (or CLOUDFLARE_API_TOKEN env)
  *   2. wrangler secret put HUB_PROXY_SECRET --name hub-forum-proxy
- *   3. wrangler deploy workers/forum-proxy.js --name hub-forum-proxy \
- *        --route 'techwiz.dad/forum/*'
+ *   3. wrangler deploy
  *   4. Verify: techwiz.dad/forum/ -> 200 board index, login/logout, post,
  *      skin switch. Then tell RetroBB session to flip board_url and run R10.
  *
