@@ -4,19 +4,23 @@
  * Contract with RetroBB (base_path=/forum, dual-serves both path forms):
  *  - Worker strips ONE /forum prefix, forwards remainder + query to the
  *    origin with Host preserved (fetch URL stays forum.techwiz.dad).
+ *  - It sends the public host as X-Forwarded-Host and proves itself with the
+ *    HUB_PROXY_SECRET credential in X-Hub-Worker. RetroBB trusts that
+ *    credential for the canonical-host exemption.
  *  - RetroBB emits /forum/-prefixed URLs itself and scopes cookie paths, so
  *    this worker does NO HTML or cookie rewriting — pass-through only, plus
  *    one defensive Location guard for any missed hardcoded redirect.
  *
  * Deploy (needs the Cloudflare account token):
  *   1. npm i -g wrangler && wrangler login   (or CLOUDFLARE_API_TOKEN env)
- *   2. wrangler deploy workers/forum-proxy.js --name hub-forum-proxy \
+ *   2. wrangler secret put HUB_PROXY_SECRET --name hub-forum-proxy
+ *   3. wrangler deploy workers/forum-proxy.js --name hub-forum-proxy \
  *        --route 'techwiz.dad/forum/*'
- *   3. Verify: techwiz.dad/forum/ -> 200 board index, login/logout, post,
+ *   4. Verify: techwiz.dad/forum/ -> 200 board index, login/logout, post,
  *      skin switch. Then tell RetroBB session to flip board_url and run R10.
  *
  * Local test (no wrangler needed, hits live origin read-only):
- *   node scripts/worker-test.mjs
+ *   HUB_PROXY_SECRET=... node scripts/worker-test.mjs
  */
 
 const ORIGIN = 'https://forum.techwiz.dad';
@@ -30,17 +34,21 @@ export function mapPath(pathname) {
 }
 
 export default {
-  async fetch(req) {
+  async fetch(req, env) {
     const url = new URL(req.url);
     const rest = mapPath(url.pathname);
     if (rest === null) return fetch(req); // shouldn't happen given the route
+    if (!env.HUB_PROXY_SECRET) {
+      return new Response('Forum proxy credential is not configured.', { status: 500 });
+    }
 
     const target = new URL(ORIGIN + rest + url.search);
-    // Marker header: origin .htaccess exempts tagged requests from the
-    // forum.techwiz.dad -> techwiz.dad/forum redirect (else proxied requests
-    // would bounce back here and loop). See snippet below.
+    // RetroBB needs the public host and a credential it can verify. Setting
+    // these here overwrites any client-supplied copy.
     const fwdHeaders = new Headers(req.headers);
-    fwdHeaders.set('X-Hub-Worker', '1');
+    fwdHeaders.set('X-Forwarded-Host', url.hostname);
+    fwdHeaders.set('X-Forwarded-Proto', 'https');
+    fwdHeaders.set('X-Hub-Worker', env.HUB_PROXY_SECRET);
     const upstream = await fetch(
       new Request(target.toString(), {
         method: req.method,
