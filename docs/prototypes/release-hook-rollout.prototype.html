@@ -1,0 +1,397 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PROTOTYPE: release hook rollout</title>
+<!--
+  PROTOTYPE, throwaway. Answers techwiz-dad-hub issue 13:
+  "Decide rollout, live check and rollback of the release hook".
+  Nothing here talks to the forum, GitHub or any session. All state is in memory.
+  The script block with id "model" is the pure part; the rest is a shell around it.
+-->
+<style>
+  :root {
+    --bg: #f6f7f7; --panel: #fff; --ink: #1c2526; --soft: #5a6769; --line: #d9dfdf;
+    --accent: #0b6e69; --accent-ink: #fff; --tint: #e3f1ef; --bad: #a3341f; --bad-tint: #fbe9e5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #141a1b; --panel: #1c2425; --ink: #e6ecec; --soft: #9dabac; --line: #334041;
+      --accent: #5cc3ba; --accent-ink: #0d1f1e; --tint: #1f3a38; --bad: #f09a86; --bad-tint: #41241e;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.5 system-ui, sans-serif; }
+  main { max-width: 1180px; margin: 0 auto; padding: 32px 20px 64px; }
+  h1 { font-size: 1.75rem; line-height: 1.2; margin: 4px 0 8px; }
+  h2 { font-size: 1.1rem; margin: 0 0 12px; }
+  h3 { font-size: .9rem; margin: 18px 0 8px; color: var(--soft); font-weight: 600; }
+  p { margin: 0 0 12px; max-width: 70ch; }
+  .tag { color: var(--accent); font-weight: 600; font-size: .9rem; }
+  .cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; align-items: start; margin-top: 24px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 20px; }
+  .stack { display: grid; gap: 20px; }
+  .state { position: sticky; top: 12px; max-height: calc(100vh - 24px); overflow: auto; }
+  @media (max-width: 860px) { .cols { grid-template-columns: minmax(0, 1fr); } .state { position: static; max-height: none; } }
+  .last { background: var(--tint); border-radius: 6px; padding: 12px 14px; margin-bottom: 8px; }
+  .last.bad { background: var(--bad-tint); }
+  .last strong { display: block; }
+  dl { display: grid; grid-template-columns: minmax(110px, 2fr) 3fr; margin: 0; }
+  dt, dd { margin: 0; padding: 6px 8px; border-top: 1px solid var(--line); }
+  dt { color: var(--soft); padding-left: 0; }
+  .changed { background: var(--tint); }
+  .badtext { color: var(--bad); font-weight: 600; }
+  button { font: inherit; text-align: left; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; min-height: 40px; cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  button:disabled { cursor: default; color: var(--soft); }
+  .btns { display: flex; flex-wrap: wrap; gap: 8px; }
+  .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 16px; }
+  .tabs button[aria-selected=true], button.next { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+  ol.steps { list-style: none; margin: 0 0 12px; padding: 0; display: grid; gap: 8px; }
+  ol.steps button { width: 100%; }
+  ol.steps p { margin: 6px 0 4px 12px; }
+  ul { margin: 0; padding-left: 20px; }
+  .soft { color: var(--soft); }
+</style>
+</head>
+<body>
+<main>
+  <div class="tag">Prototype. Nothing here touches the live board.</div>
+  <h1>Turning on release announcements, and turning them off again</h1>
+  <p>When a new version is released, a watcher notices, the RetroBB session writes the announcement, and a small
+     forum plugin (the hook) posts it. This demo is for deciding three things: what order to switch those parts on,
+     how to check the live board without posting anything in public, and which off switch to use when.</p>
+
+  <div class="cols">
+    <section class="panel state" aria-live="polite">
+      <h2>Current state</h2>
+      <div id="state"></div>
+    </section>
+    <div class="stack">
+      <section class="panel">
+        <h2>Guided walkthroughs</h2>
+        <div class="tabs" role="tablist" id="tabs"></div>
+        <div id="walk"></div>
+      </section>
+      <section class="panel">
+        <h2>Free play</h2>
+        <p class="soft">Press anything in any order.</p>
+        <div id="free"></div>
+      </section>
+      <section class="panel">
+        <h2>Left out of the model</h2>
+        <ul>
+          <li>The wait between two posts by the same author (settled: the session waits and resends).</li>
+          <li>The whole board being closed for maintenance (settled: the session retries later).</li>
+          <li>Where the plugin's files are kept, and where the session keeps its copy of the secret. Those are choices, not behaviour.</li>
+        </ul>
+      </section>
+    </div>
+  </div>
+</main>
+
+<script id="model">
+// Pure model: act(state, action) -> new state. No page access in this block.
+const Model = (() => {
+  const initial = () => ({
+    files: false,        // plugin files are on the live board
+    table: false,        // the "already announced" record table exists
+    enabled: false,      // switched on in AdminCP
+    settings: 'none',    // none | good | badAuthor
+    staffForum: false,   // a pretend project mapped to a staff-only forum
+    secretId: 1,         // the secret the board holds when settings are present
+    callerSecret: 0,     // 0 = the session has none
+    setupFirst: true,    // hook checks its own setup before reading the request
+    detector: 'off',     // off | running | paused
+    releases: [],        // {name, status, posts}  untracked|waiting|posted|failed
+    records: [],         // release names the hook remembers
+    staffTopics: 0,
+    proven: [],          // subset of PROOFS
+    last: null,
+  });
+
+  const PROOFS = ['route', 'secret', 'author', 'table', 'write'];
+
+  // What the hook replies to one call. Mirrors the contract in issues 5 and 9.
+  function call(s, { secret, kind, release }) {
+    const r = (status, note, proves = []) => ({ status, note, proves });
+    if (!s.files || !s.enabled || s.settings === 'none')
+      return r(404, 'The hook is not there: the plugin is missing, switched off, or has no settings. All three look the same from outside.');
+    if (secret !== s.secretId) return r(403, 'The hook is there, but this is not its secret.', ['route']);
+    const setup = () => {
+      if (s.settings === 'badAuthor') return r(500, 'The author named in the settings does not exist.', ['route', 'secret']);
+      if (!s.table) return r(500, 'The record table is missing. Database updates did not finish.', ['route', 'secret', 'author']);
+      return null;
+    };
+    if (s.setupFirst) { const bad = setup(); if (bad) return bad; }
+    if (kind === 'madeUp' || (kind === 'staff' && !s.staffForum))
+      return r(422, 'Refused, as it should be: no such project. Nothing was posted.',
+        s.setupFirst ? ['route', 'secret', 'author', 'table'] : ['route', 'secret']);
+    const bad = setup(); if (bad) return bad;
+    if (kind === 'release' && s.records.includes(release)) return r(409, 'Already announced. Nothing was posted.', ['route', 'secret', 'author', 'table']);
+    return r(201, 'Posted.', PROOFS);
+  }
+
+  function announce(s, rel, out) {
+    const reply = call(s, { secret: s.callerSecret, kind: 'release', release: rel.name });
+    if (reply.status === 201) { rel.posts++; s.records.push(rel.name); }
+    if (reply.status === 201 || reply.status === 409) rel.status = 'posted';
+    else if (rel.posts === 0) rel.status = 'failed';
+    s.proven = reply.proves;
+    out.push(rel.name + ': ' + reply.status + '. ' + reply.note);
+    return reply.status;
+  }
+
+  function act(prev, action) {
+    const s = JSON.parse(JSON.stringify(prev));
+    let text = '', bad = false;
+    const probe = args => {
+      const x = call(s, args);
+      s.proven = x.proves; text = 'Reply ' + x.status + '. ' + x.note;
+      bad = ![201, 409].includes(x.status) && x.status !== args.want;
+      return x;
+    };
+    const setup = t => { s.proven = []; text = t; };
+    const batch = list => {
+      const out = [];
+      bad = list.map(rel => announce(s, rel, out)).some(c => c !== 201 && c !== 409);
+      text = out.join(' ') + (bad ? ' The session reports it and opens an issue. The watcher will not bring it up again.' : '');
+    };
+    switch (action) {
+      case 'deploy':
+        s.files = true; s.table = true;
+        setup('The files are copied and database updates ran. ' + (s.enabled ? 'The plugin stays switched on.' : 'The plugin arrives switched off.')); break;
+      case 'deployHalf':
+        s.files = true;
+        setup(s.table ? 'The files are copied. The record table was already there.' : 'The files are copied, but database updates failed. The deploy still looks successful and the board stays open. Only a staff banner and a log file say so.'); break;
+      case 'dbUpdate':
+        if (s.files) { s.table = true; setup('Database updates finished. The record table exists.'); }
+        else { text = 'Nothing to update: the plugin files are not on the board yet.'; bad = true; } break;
+      case 'enable':
+        if (s.files) { s.enabled = true; setup(s.settings === 'none' ? 'Switched on, but with no settings it still behaves as if it were not there.' : 'Switched on. With settings in place, it now accepts calls.'); }
+        else { text = 'The plugin is not listed in AdminCP, because its files are not on the board.'; bad = true; } break;
+      case 'disable': s.enabled = false; setup('Switched off. The record of past announcements is kept.'); break;
+      case 'uninstall':
+        s.files = s.table = s.enabled = false; s.records = [];
+        setup('Uninstalled. This deleted the files and the record of what was already announced.'); bad = true; break;
+      case 'settings': s.settings = 'good'; setup('Settings are in config.php: secret, author and forums.'); break;
+      case 'settingsTypo': s.settings = 'badAuthor'; setup('Settings are in config.php, with the author name misspelled.'); break;
+      case 'unsettings': s.settings = 'none'; s.staffForum = false; setup('Settings removed. The hook now behaves as if it were not there.'); break;
+      case 'rotate': s.secretId++; setup('The board has a new secret. The session still holds its old copy, if it had one.'); break;
+      case 'giveSecret': s.callerSecret = s.secretId; setup('The session now has the same secret as the board.'); break;
+      case 'giveWrong': s.callerSecret = -1; setup('The session has a copy with a mistake in it. Nobody can see that yet.'); break;
+      case 'mapStaff':
+        if (s.settings === 'none') { text = 'Add the settings first.'; bad = true; }
+        else { s.staffForum = !s.staffForum; setup(s.staffForum ? 'A pretend project now points at a staff-only forum.' : 'The pretend project is removed.'); } break;
+      case 'order': s.setupFirst = !s.setupFirst; setup(s.setupFirst ? 'The hook now checks its own setup before it reads the request.' : 'The hook now reads the request first and only looks at its own setup when it is about to post.'); break;
+      case 'probeWrong': probe({ secret: 'deliberately wrong', kind: 'madeUp', want: 403 }); break;
+      case 'probeMadeUp': probe({ secret: s.callerSecret, kind: 'madeUp', want: 422 }); break;
+      case 'probeStaff': if (probe({ secret: s.callerSecret, kind: 'staff', want: 201 }).status === 201) { s.staffTopics++; text += ' Only staff can see it.'; } break;
+      case 'start':
+        s.detector = 'running';
+        text = prev.detector === 'paused' ? 'The watcher is running again, with every release from the pause still waiting.' : prev.detector === 'running' ? 'The watcher is already running.' : 'The watcher is running. It treats every release up to now as old news.'; break;
+      case 'pause':
+        if (s.detector === 'running') { s.detector = 'paused'; text = 'The watcher is paused. New releases will wait.'; }
+        else { text = 'The watcher is not running.'; bad = true; } break;
+      case 'release': {
+        const rel = { name: 'Release ' + (s.releases.length + 1), status: s.detector === 'off' ? 'untracked' : 'waiting', posts: 0 };
+        s.releases.push(rel); text = rel.name + ' is out on GitHub.'; break;
+      }
+      case 'tick': {
+        const due = s.releases.filter(r => r.status === 'waiting');
+        if (s.detector !== 'running') text = 'Nobody looked: the watcher is ' + s.detector + '.';
+        else if (!due.length) text = 'The watcher looked and found nothing new.';
+        else batch(due);
+        break;
+      }
+      case 'askMissed': {
+        const due = s.releases.filter(r => r.status === 'failed' || r.status === 'untracked');
+        if (due.length) batch(due); else text = 'There are no missed releases.';
+        break;
+      }
+      case 'askAgain': {
+        const rel = s.releases[s.releases.length - 1];
+        if (!rel) { text = 'There are no releases yet.'; bad = true; break; }
+        batch([rel]);
+        if (rel.posts > 1) { text += ' It is now on the forum twice.'; bad = true; }
+        break;
+      }
+      default: throw new Error('unknown action ' + action);
+    }
+    s.last = { action, text, bad };
+    return s;
+  }
+  return { initial, act, PROOFS };
+})();
+</script>
+
+<script id="content">
+const LABELS = {
+  deploy: 'Deploy the plugin', deployHalf: 'Deploy, but database updates fail', dbUpdate: 'Run database updates',
+  settings: 'Add the settings', settingsTypo: 'Add settings with a misspelled author', enable: 'Switch the plugin on',
+  giveSecret: 'Give the session its copy of the secret', giveWrong: 'Give the session a mistyped copy',
+  probeWrong: 'Call with a wrong secret', probeMadeUp: 'Call for a made-up project',
+  mapStaff: 'Add or remove a staff-only test forum', probeStaff: 'Post a test to the staff-only forum',
+  order: 'Change what the hook checks first',
+  start: 'Start or resume the watcher', release: 'Publish a release', tick: 'Let 15 minutes pass',
+  askMissed: 'Ask the session to announce missed releases', askAgain: 'Ask the session to announce the newest release again',
+  pause: 'Pause the watcher', unsettings: 'Remove the settings', disable: 'Switch the plugin off',
+  rotate: 'Change the secret on the board', uninstall: 'Uninstall the plugin',
+};
+const GROUPS = [
+  ['Owner: set up the board', ['deploy', 'deployHalf', 'dbUpdate', 'settings', 'settingsTypo', 'enable']],
+  ['Set up the session', ['giveSecret', 'giveWrong', 'start']],
+  ['Check the live board', ['probeWrong', 'probeMadeUp', 'mapStaff', 'probeStaff', 'order']],
+  ['Everyday running', ['release', 'tick', 'askMissed', 'askAgain']],
+  ['Off switches', ['pause', 'unsettings', 'disable', 'rotate', 'uninstall']],
+];
+const LIVE = ['deploy', 'settings', 'enable', 'giveSecret', 'start'];
+// Each step: [action, what to notice]. `before` runs silently to set the scene.
+const WALKS = [
+  { name: 'Suggested order', text: 'Everything is set up and checked before the watcher starts. Watch the "Proven" list fill in without a single public post.', before: [], steps: [
+    ['deploy', 'Safe on its own: the plugin arrives switched off.'],
+    ['settings', 'Also safe: the plugin is still off.'],
+    ['enable', 'The hook can now be reached, but only someone with the secret can use it.'],
+    ['probeWrong', 'A 403 is the good answer. It proves the address, the plugin and the settings are all live.'],
+    ['giveSecret', 'The session can now identify itself.'],
+    ['probeMadeUp', 'A 422 is the good answer. Four of the five things are proven and nothing was posted.'],
+    ['start', 'Last, so no release can reach a half-built hook.'],
+    ['release', 'The first real release is the first real post.'],
+    ['tick', 'This proves the fifth thing. Is that acceptable, or do you want the staff-only test first?'],
+  ] },
+  { name: 'Watcher started too early', text: 'The watcher is started before the hook is ready, and a release comes out in between.', before: ['deploy'], steps: [
+    ['start', 'Nothing looks wrong yet.'],
+    ['release', 'A release comes out while the hook is still switched off.'],
+    ['tick', 'It failed, and the watcher has already moved on.'],
+    ['settings', 'Now the owner finishes the setup.'],
+    ['enable', ''],
+    ['giveSecret', ''],
+    ['tick', 'The hook works now, but the release is not picked up. The watcher remembers what it handed over, not what got posted.'],
+    ['askMissed', 'Someone has to ask for it by hand.'],
+  ] },
+  { name: 'Half-finished deploy', text: 'Database updates fail during the deploy, and the deploy does not say so. The question is whether the no-post check catches it. It starts with a hook that reads the request first.', before: ['order'], steps: [
+    ['deployHalf', 'The board looks healthy.'],
+    ['settings', ''], ['enable', ''], ['giveSecret', ''],
+    ['probeMadeUp', 'This looks like a pass. Compare the "Proven" list: the record table is not on it.'],
+    ['order', 'Now build the hook the other way round.'],
+    ['probeMadeUp', 'The same call now finds the problem, before any release does.'],
+    ['dbUpdate', 'The owner runs database updates from AdminCP.'],
+    ['probeMadeUp', 'Now a 422 can be trusted.'],
+  ] },
+  { name: 'Staff-only test', text: 'An alternative check that proves the whole path, including saving a topic, at the cost of a temporary setting and a topic to delete.', before: ['deploy', 'settings', 'enable', 'giveSecret'], steps: [
+    ['probeMadeUp', 'Without a post, saving a topic stays unproven.'],
+    ['mapStaff', 'The owner edits config.php to add a pretend project.'],
+    ['probeStaff', 'All five are proven. The public forum is untouched.'],
+    ['mapStaff', 'The owner edits config.php again to remove it. Is the extra proof worth two edits?'],
+  ] },
+  { name: 'Pause or pull the plug', text: 'Two ways to stop, side by side. One keeps releases waiting and the other loses track of them.', before: LIVE, steps: [
+    ['pause', 'First way: pause the watcher.'],
+    ['release', ''],
+    ['tick', 'The release waits.'],
+    ['start', ''],
+    ['tick', 'It is announced late, with nobody chasing it.'],
+    ['unsettings', 'Second way: remove the settings and leave the watcher running.'],
+    ['release', ''],
+    ['tick', 'It fails, and an issue is opened.'],
+    ['settings', 'The owner puts the settings back.'],
+    ['tick', 'It is still not announced. For a planned stop, pause first.'],
+    ['askMissed', 'Recovered by hand.'],
+  ] },
+  { name: 'Leaked secret', text: 'Someone else may have the secret. Pausing the watcher does not help, because they can call the hook directly.', before: [...LIVE, 'release', 'tick'], steps: [
+    ['pause', 'Keeps new releases waiting while you work.'],
+    ['rotate', 'This is the step that locks the other person out.'],
+    ['probeMadeUp', 'The session is locked out too, which shows the old secret is dead.'],
+    ['giveSecret', ''],
+    ['probeMadeUp', 'The session is back in.'],
+    ['start', 'Anything released meanwhile is now picked up.'],
+  ] },
+  { name: 'Uninstall trap', text: 'Uninstall sits near the off switch in AdminCP, but it also forgets what was already announced.', before: [...LIVE, 'release', 'tick'], steps: [
+    ['askAgain', 'Normally, asking twice is harmless.'],
+    ['uninstall', 'Look at "Announcements remembered".'],
+    ['deploy', 'The next deploy puts the plugin back, with an empty memory.'],
+    ['enable', ''],
+    ['askAgain', 'The same release is now on the forum twice. Uninstall should not be on the list of off switches.'],
+  ] },
+];
+</script>
+
+<script>
+const $ = id => document.getElementById(id);
+const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; };
+let state = Model.initial(), before = null, walk = 0, step = 0;
+
+const PROOF_TEXT = { route: 'The hook can be reached', secret: 'The secrets match', author: 'The author exists', table: 'It can remember announcements', write: 'It can save a topic' };
+const STATUS = { untracked: 'released before the watcher started', waiting: 'waiting for the watcher', posted: 'announced', failed: 'failed, needs someone to ask' };
+function fields(s) {
+  const secret = s.callerSecret === 0 ? 'none yet' : s.settings === 'none' ? 'has a copy, but the board has no settings' : s.callerSecret === s.secretId ? 'matches the board' : 'does not match the board';
+  const total = s.releases.reduce((n, r) => n + r.posts, 0);
+  return [
+    ['The board', [
+      ['Plugin files', s.files ? 'on the board' : 'not on the board'],
+      ['Record table', s.table ? 'ready' : 'missing', s.files && !s.table],
+      ['Plugin', s.enabled ? 'switched on' : 'switched off'],
+      ['Settings', { none: 'none', good: 'in place', badAuthor: 'in place, author misspelled' }[s.settings], s.settings === 'badAuthor'],
+      ['Staff-only test forum', s.staffForum ? 'set up' : 'not set up'],
+      ['Hook checks first', s.setupFirst ? 'its own setup' : 'the request'],
+    ]],
+    ['The session', [
+      ['Copy of the secret', secret, secret.startsWith('does not')],
+      ['Watcher', s.detector],
+    ]],
+    ['Proven since the last setup change', Model.PROOFS.map(p => [PROOF_TEXT[p], s.proven.includes(p) ? 'yes' : 'not yet'])],
+    ['Announcements', [
+      ['Public topics', String(total)],
+      ['Staff-only test topics', String(s.staffTopics)],
+      ['Announcements remembered', s.records.join(', ') || 'none'],
+      ...s.releases.map(r => [r.name, r.posts > 1 ? 'announced ' + r.posts + ' times' : STATUS[r.status], r.posts > 1 || r.status === 'failed']),
+    ]],
+  ];
+}
+function renderState() {
+  const old = new Map(before ? fields(before).flatMap(g => g[1]).map(f => [f[0], f[1]]) : []);
+  const box = $('state'); box.replaceChildren();
+  const l = state.last;
+  box.append(el('div', { className: 'last' + (l && l.bad ? ' bad' : '') },
+    el('strong', { textContent: l ? LABELS[l.action] : 'Starting point' }), l ? l.text : 'Nothing is set up yet.'));
+  for (const [title, rows] of fields(state)) {
+    const dl = el('dl');
+    for (const [k, v, bad] of rows) {
+      const c = before && old.get(k) !== v ? ' changed' : '';
+      dl.append(el('dt', { textContent: k, className: c }), el('dd', { textContent: v, className: c + (bad ? ' badtext' : '') }));
+    }
+    box.append(el('h3', { textContent: title }), dl);
+  }
+}
+function go(a) { before = state; state = Model.act(state, a); renderState(); }
+function startWalk(i) {
+  walk = i; step = 0; before = null;
+  state = WALKS[i].before.reduce(Model.act, Model.initial());
+  if (state.last) state.last = null;
+  renderState(); renderWalk();
+  if (WALKS[i].before.length) $('state').querySelector('.last').lastChild.textContent = 'Some of the setup is already done for this walkthrough.';
+}
+function renderWalk() {
+  $('tabs').replaceChildren(...WALKS.map((w, i) => {
+    const b = el('button', { textContent: w.name, onclick: () => startWalk(i) });
+    b.setAttribute('role', 'tab'); b.setAttribute('aria-selected', i === walk); return b;
+  }));
+  const w = WALKS[walk], ol = el('ol', { className: 'steps' });
+  w.steps.forEach(([a, note], i) => {
+    const li = el('li', {}, el('button', {
+      textContent: (i + 1) + '. ' + LABELS[a] + (i < step ? ' (done)' : ''), disabled: i !== step, className: i === step ? 'next' : '',
+      onclick: () => { step++; go(a); renderWalk(); const n = $('walk').querySelector('.next'); if (n) n.focus({ preventScroll: true }); },
+    }));
+    if (i < step && note) li.append(el('p', { textContent: note }));
+    ol.append(li);
+  });
+  $('walk').replaceChildren(el('p', { textContent: w.text }), ol, el('button', { textContent: 'Start this walkthrough again', onclick: () => startWalk(walk) }));
+}
+for (const [title, acts] of GROUPS)
+  $('free').append(el('h3', { textContent: title }), el('div', { className: 'btns' }, ...acts.map(a => el('button', { textContent: LABELS[a], onclick: () => go(a) }))));
+$('free').append(el('h3', { textContent: 'Start over' }), el('button', { textContent: 'Reset everything', onclick: () => startWalk(0) }));
+startWalk(0);
+</script>
+</body>
+</html>
